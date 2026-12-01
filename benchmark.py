@@ -38,7 +38,7 @@ def baseline_a_csv_diff_count(path_a: Path, path_b: Path) -> int:
             for sname, spath, kind in sheets:
                 data = xdiff._sheet_data(zf, spath, zf.read(spath), kind)
                 rows = xdiff.extract_sheet_rows(data, spath, sst, d_idx, date1904)
-                for rnum, cells, _ in rows:
+                for rnum, cells in rows:
                     vals = ",".join(f"{k}:{cells[k][0]}" for k in sorted(cells))
                     lines.append(f"{sname}!{rnum}:{vals}")
         return lines

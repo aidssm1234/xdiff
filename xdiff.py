@@ -24,9 +24,10 @@ import tempfile
 import webbrowser
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Union
 from urllib.parse import unquote
 from xml.parsers import expat
 
@@ -84,7 +85,8 @@ MAX_EXCEL_COL = 16384
 # cell_type: 'n' (number), 'd' (date), 's' (string), 'b' (bool), 'e' (error), '' (empty)
 Cell = tuple[str, str, str]
 EMPTY_CELL: Cell = ("", "", "")
-RowKey = tuple[tuple[int, Cell], ...]
+ParsedRow = tuple[int, dict[int, Cell]]
+RowKey = Union[int, tuple[tuple[int, Cell], ...]]
 Row = tuple[int, dict[int, Cell], RowKey]
 
 
@@ -422,11 +424,10 @@ def extract_sheet_rows(
     sst: list[str],
     date_style_indices: set[int],
     date1904: bool,
-    canonicalize: Callable[[str, int], str] = _canonicalize_formula_for_row,
-    reuse: dict[int, Row] | None = None,
-) -> list[Row]:
-    """Read cells, expand shared formulas, and build exact typed row keys."""
-    rows: list[tuple[int, dict[int, Cell]]] = []
+    reuse: dict[int, ParsedRow] | None = None,
+) -> list[ParsedRow]:
+    """Read typed cells and expand shared formulas."""
+    rows: list[ParsedRow] = []
     shared_formulas: dict[int, tuple[int, int, str]] = {}
     pending: list[tuple[int, int, int, dict[int, Cell]]] = []
     last_row = 0
@@ -437,7 +438,7 @@ def extract_sheet_rows(
             raise WorkbookError(f"invalid row order or index in {sheet_path}: {row_num}")
         last_row = row_num
         if reuse and row_num in reuse:
-            rows.append((row_num, reuse[row_num][1]))
+            rows.append(reuse[row_num])
             continue
         cells: dict[int, Cell] = {}
         fallback_col = 1
@@ -527,25 +528,19 @@ def extract_sheet_rows(
             formula, row_num - base_row, col_idx - base_col, normalize=False,
         ), kind)
 
-    return [
-        reuse[row] if reuse and row in reuse else (row, cells, tuple(
-            (col, (cell[0], canonicalize(cell[1], row), cell[2]) if cell[1] else cell)
-            for col, cell in sorted(cells.items())
-        ))
-        for row, cells in rows
-    ]
+    return rows
 
 
 def _shared_formula_present(data: ET.Element) -> bool:
     return any(f.get("t") == "shared" for f in data.iter(TAG_F))
 
 
-def _unchanged_rows(data_a: ET.Element, data_b: ET.Element, rows: list[Row]) -> dict[int, Row]:
+def _unchanged_rows(data_a: ET.Element, data_b: ET.Element, rows: list[ParsedRow]) -> dict[int, ParsedRow]:
     # An identical follower can change when its shared formula master changes.
     if _shared_formula_present(data_a) or _shared_formula_present(data_b):
         return {}
     old_rows = {row[0]: row for row in rows}
-    reuse: dict[int, Row] = {}
+    reuse: dict[int, ParsedRow] = {}
     for a, b in zip(data_a.iter(TAG_ROW), data_b.iter(TAG_ROW)):
         r = a.get("r")
         if not r or r != b.get("r"):
@@ -558,6 +553,38 @@ def _unchanged_rows(data_a: ET.Element, data_b: ET.Element, rows: list[Row]) -> 
             # Equal child counts in preorder imply equal tree shapes.
             reuse[key] = old_rows[key]
     return reuse
+
+
+def _row_alignment_keys(
+    rows_a: list[ParsedRow], rows_b: list[ParsedRow], identical: dict[int, ParsedRow],
+) -> tuple[list[Row], list[Row]]:
+    anchored = set()
+    if identical:
+        def first_value(cells: dict[int, Cell]) -> tuple[int, str, str]:
+            col = min(cells)
+            value, _, kind = cells[col]
+            return col, value, kind
+
+        count_a = Counter(first_value(cells) for _, cells in rows_a)
+        count_b = Counter(first_value(cells) for _, cells in rows_b)
+        for row, cells in identical.values():
+            anchor = first_value(cells)
+            if count_a[anchor] == count_b[anchor] == 1:
+                # No other row can have the same full key if this typed value is unique.
+                anchored.add(row)
+
+    canonicalize = lru_cache(maxsize=8192)(_canonicalize_formula_for_row)
+
+    def with_keys(rows: list[ParsedRow]) -> list[Row]:
+        return [
+            (row, cells, row if row in anchored else tuple(
+                (col, (cell[0], canonicalize(cell[1], row), cell[2]) if cell[1] else cell)
+                for col, cell in sorted(cells.items())
+            ))
+            for row, cells in rows
+        ]
+
+    return with_keys(rows_a), with_keys(rows_b)
 
 
 def _values_equal(a: Cell, b: Cell, tolerance: float) -> bool:
@@ -882,10 +909,10 @@ def diff_workbooks(path_a: Path, path_b: Path, tolerance: float = 1e-9) -> dict[
 
             data_a = _sheet_data(zfa, part_a, raw_a, kind_a)
             data_b = _sheet_data(zfb, part_b, raw_b, kind_b) if raw_a != raw_b or kind_a != kind_b else data_a
-            canonicalize = lru_cache(maxsize=8192)(_canonicalize_formula_for_row)
-            rows_a = extract_sheet_rows(data_a, part_a, sst_a, date_a, epoch_a, canonicalize)
-            reuse = _unchanged_rows(data_a, data_b, rows_a) if same_context else None
-            rows_b = extract_sheet_rows(data_b, part_b, sst_b, date_b, epoch_b, canonicalize, reuse)
+            cells_a = extract_sheet_rows(data_a, part_a, sst_a, date_a, epoch_a)
+            reuse = _unchanged_rows(data_a, data_b, cells_a) if same_context else {}
+            cells_b = extract_sheet_rows(data_b, part_b, sst_b, date_b, epoch_b, reuse)
+            rows_a, rows_b = _row_alignment_keys(cells_a, cells_b, reuse)
 
             fp_a = [r[2] for r in rows_a]
             fp_b = [r[2] for r in rows_b]
