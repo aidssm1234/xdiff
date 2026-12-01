@@ -18,30 +18,30 @@ Requires Python 3.9+ (zero third-party packages).
 
 ```bash
 # Terminal diff
-python3 xdiff.py examples/Q4_Budget_v3.xlsx examples/Q4_Budget_v4.xlsx
+python3 xdiff.py Q4_Budget_v3.xlsx Q4_Budget_v4.xlsx
 
 # Generate standalone offline HTML audit report
 python3 xdiff.py old.xlsx new.xlsx --html report.html
 
-# CI / Git gate: fail if any formula was hardcoded or modified
+# CI / Git gate: fail if an existing formula was hardcoded, modified, or removed
 python3 xdiff.py old.xlsx new.xlsx --fail-on-formula-change --json diff.json
 ```
+
+Formula deletion also includes formulas lost with a removed row or worksheet. Invalid
+or incomplete workbooks return exit code 2.
 
 ## Verification & Benchmark
 
 ```bash
-# Run unit tests
-python3 -m unittest discover -s tests -v
+# Run unit tests and seeded correctness cases from the repository root
+python3 -m unittest discover -v
 
 # Run objective benchmark vs. CSV diff & 15-line XML regex baselines
 python3 benchmark.py
 ```
 
-Latest benchmark results (50,000-cell 5-sheet workbook + 30 synthetic edge-case pairs):
-- **Formula-Tamper Recall**: `100.0%` (vs. CSV diff baseline: `0.0%`)
-- **Style / `sharedStrings`-Shift False Positive Rate**: `0.0%` (vs. XML Regex baseline: `50.0%`)
-- **Middle Row-Insertion False Positive Rate**: `0.0%` (vs. XML Regex baseline: `40.0%`)
-- **50,000-cell Latency**: `115.5 ms` median / `122.8 ms` p95
+The benchmark measures formula hardcoding recall, false positives from style and row
+changes, and latency on a 50,000-cell workbook. Timing depends on the host.
 
 ## License
 

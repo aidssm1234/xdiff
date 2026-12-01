@@ -24,10 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import xdiff  # noqa: E402
-try:
-    from tests.test_xdiff import build_xlsx  # noqa: E402
-except ImportError:
-    from test_xdiff import build_xlsx  # noqa: E402
+from test_xdiff import build_xlsx  # noqa: E402
 
 REGEX_CELL_RE = re.compile(r'<c\s+r="([A-Z]+\d+)"[^>]*>(.*?)</c>')
 
@@ -37,9 +34,10 @@ def baseline_a_csv_diff_count(path_a: Path, path_b: Path) -> int:
     def dump_vals(p: Path) -> list[str]:
         lines = []
         with zipfile.ZipFile(p, "r") as zf:
-            sst, d_idx, sheets = xdiff.load_workbook_meta(zf)
-            for sname, spath in sheets:
-                rows = xdiff.extract_sheet_rows(zf, spath, sst, d_idx, 1e-9)
+            sst, d_idx, sheets, date1904 = xdiff.load_workbook_meta(zf)
+            for sname, spath, kind in sheets:
+                data = xdiff._sheet_data(zf, spath, zf.read(spath), kind)
+                rows = xdiff.extract_sheet_rows(data, spath, sst, d_idx, date1904)
                 for rnum, cells, _ in rows:
                     vals = ",".join(f"{k}:{cells[k][0]}" for k in sorted(cells))
                     lines.append(f"{sname}!{rnum}:{vals}")
@@ -175,10 +173,19 @@ def run_evaluator() -> int:
         build_xlsx(large_b, sheets_b)
 
         latencies_ms: list[float] = []
+        expected_events = {
+            ("Sheet3", "FORMULA_HARDCODED", "E501"),
+            ("Sheet3", "VALUE_CHANGED", "B1000"),
+            ("Sheet3", "VALUE_CHANGED", "E1000"),
+        }
+        gate_workbook = True
         for _ in range(10):
             t0 = time.perf_counter()
             large_rep = xdiff.diff_workbooks(large_a, large_b)
             latencies_ms.append((time.perf_counter() - t0) * 1000)
+            events = large_rep["events"]
+            actual = {(e["sheet"], e["kind"], e["coord"]) for e in events}
+            gate_workbook &= actual == expected_events and len(events) == len(expected_events)
 
         latencies_ms.sort()
         p95_ms = latencies_ms[int(0.95 * (len(latencies_ms) - 1))]
@@ -198,8 +205,9 @@ def run_evaluator() -> int:
         print(f"Gate 1 (Recall == 100%):                {'PASS' if gate_1 else 'FAIL'}")
         print(f"Gate 2 (Style FPR == 0% & Ins < 5%):    {'PASS' if gate_2 else 'FAIL'}")
         print(f"Gate 3 (50k-cell p95 < 300 ms):         {'PASS' if gate_3 else 'FAIL'}")
+        print(f"50k-cell expected events:              {'PASS' if gate_workbook else 'FAIL'}")
 
-        return 0 if (gate_1 and gate_2 and gate_3) else 1
+        return 0 if (gate_1 and gate_2 and gate_3 and gate_workbook) else 1
 
 
 if __name__ == "__main__":
