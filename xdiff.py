@@ -17,14 +17,19 @@ import html as html_lib
 import json
 import math
 import os
+import posixpath
 import re
 import sys
 import tempfile
 import webbrowser
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import Counter
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Union
+from urllib.parse import unquote
+from xml.parsers import expat
 
 __version__ = "0.1.0"
 
@@ -51,21 +56,42 @@ ATTR_R_ID = f"{{{NS_REL}}}id"
 
 # Standard Excel built-in date/time numFmtId codes
 BUILTIN_DATE_FMT_IDS = {
-    14, 15, 16, 17, 18, 19, 20, 21, 22,
+    14, 15, 16, 17, 22,
     27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
-    45, 46, 47, 50, 51, 52, 53, 54, 55, 56, 57, 58,
+    50, 51, 52, 53, 54, 55, 56, 57, 58,
 }
-
-CELL_REF_RE = re.compile(r"^([A-Z]+)(\d+)$")
-REF_SHIFT_RE = re.compile(r"(\$?[A-Z]+)(\$?)(\d+)")
-DATE_CODE_STRIP_RE = re.compile(r'"[^"]*"|\[[^\]]*\]|\\.')
-DATE_TOKEN_RE = re.compile(r"[ymdhs]", re.IGNORECASE)
-EXCEL_EPOCH = datetime.datetime(1899, 12, 30)
+FORMULA_PART_RE = re.compile(
+    r'(?P<literal>"(?:[^"]|"")*")'
+    r"|'(?:[^']|'')*'"
+    r"|\[(?:'(?:[\[\]'#@]|(?![\[\]'#@]))|[^'\[\]]|"
+    r"\[(?:'(?:[\[\]'#@]|(?![\[\]'#@]))|[^'\[\]])*\])*\]"
+    r"|(?P<qualifier>(?<![\w.\\])[\w.\\]+(?::[\w.\\]+)?!|!)"
+    r"|(?<![\w.\\$])(?P<reference>"
+    r"(?P<column>\$?[A-Za-z]{1,3})(?P<row>\$?[1-9][0-9]{0,6})"
+    r"|\$?[1-9][0-9]{0,6}:\$?[1-9][0-9]{0,6}"
+    r"|\$?[A-Za-z]{1,3}:\$?[A-Za-z]{1,3}"
+    r")(?![\w.\\$!]|[ \t\r\n]*[(\[])"
+    r"|(?P<space>\s+)",
+)
+REFERENCE_PART_RE = re.compile(r"(\$?[A-Z]+)(\$?[0-9]+)?|(\$?[0-9]+)")
+DATE_CODE_STRIP_RE = re.compile(r'"[^"]*"|\[[^\]]*\]|\\.|_.|\*.')
+ELAPSED_TIME_RE = re.compile(r"\[(?:h+|m+|s+)\]", re.IGNORECASE)
+EXCEL_EPOCH = datetime.datetime(1899, 12, 31)
+EXCEL_1904_EPOCH = datetime.datetime(1904, 1, 1)
+MAX_EXCEL_ROW = 1048576
+MAX_EXCEL_COL = 16384
 
 # Lightweight Cell tuple: (display_value: str, formula: str, cell_type: str)
 # cell_type: 'n' (number), 'd' (date), 's' (string), 'b' (bool), 'e' (error), '' (empty)
 Cell = tuple[str, str, str]
 EMPTY_CELL: Cell = ("", "", "")
+ParsedRow = tuple[int, dict[int, Cell]]
+RowKey = Union[int, tuple[tuple[int, Cell], ...]]
+Row = tuple[int, dict[int, Cell], RowKey]
+
+
+class WorkbookError(ValueError):
+    """An incomplete, malformed or unsupported workbook."""
 
 
 def col_to_index(col_letters: str) -> int:
@@ -83,45 +109,129 @@ def index_to_col(idx: int) -> str:
     return "".join(reversed(chars))
 
 
-def _is_date_format_code(code: str) -> bool:
-    cleaned = DATE_CODE_STRIP_RE.sub("", code)
-    return bool(DATE_TOKEN_RE.search(cleaned))
+def _is_calendar_format(code: str) -> bool:
+    # Elapsed formats (e.g. [h]:mm:ss) are durations, stored as numbers.
+    if ELAPSED_TIME_RE.search(code):
+        return False
+    cleaned = DATE_CODE_STRIP_RE.sub("", code).lower()
+    # Time-only styles don't imply a calendar date. Keep the complete number.
+    return bool(re.search(r"[yd]", cleaned) or ("m" in cleaned and not re.search(r"[hs]", cleaned)))
 
 
-def _format_excel_date(serial_str: str) -> str:
+def _format_excel_date(serial_str: str, date1904: bool) -> str:
     try:
         serial = float(serial_str)
-        if serial < 0 or serial > 2958465:  # Valid Excel date range up to year 9999
+        if not math.isfinite(serial) or serial < 0:
             return serial_str
-        dt = EXCEL_EPOCH + datetime.timedelta(days=serial)
-        if abs(serial - round(serial)) < 1e-6:
-            return dt.strftime("%Y-%m-%d")
-        return dt.strftime("%Y-%m-%d %H:%M:%S")
+        # Excel reserves serial 60 for the fictitious 1900-02-29.
+        if not date1904 and 60 <= serial < 61:
+            dt = EXCEL_EPOCH + datetime.timedelta(days=serial - 60)
+            return "1900-02-29" + _date_text(dt)[10:]
+        epoch = EXCEL_1904_EPOCH if date1904 else EXCEL_EPOCH
+        days = serial - 1 if not date1904 and serial >= 61 else serial
+        return _date_text(epoch + datetime.timedelta(days=days))
     except (ValueError, OverflowError):
         return serial_str
 
 
+def _date_text(dt: datetime.datetime) -> str:
+    if dt.time() == datetime.time() and dt.tzinfo is None:
+        return dt.date().isoformat()
+    if dt.microsecond and dt.tzinfo is None:
+        return dt.isoformat(sep=" ").rstrip("0").rstrip(".")
+    return dt.isoformat(sep=" ")
+
+
+def _translate_component(col: str, row: str, row_delta: int, col_delta: int, relative: bool) -> str | None:
+    letters = col.lstrip("$")
+    if len(letters) == 3 and letters > "XFD":
+        return None
+    if row:
+        number = int(row.lstrip("$"))
+        if number > MAX_EXCEL_ROW:
+            return None
+        if not row.startswith("$"):
+            number += row_delta
+            if relative:
+                # NUL cannot occur in OOXML text, so this marker cannot alias a table reference.
+                row = f"\0{number}\0"
+            elif 1 <= number <= MAX_EXCEL_ROW:
+                row = str(number)
+            else:
+                return "#REF!"
+    if col_delta and col and not col.startswith("$"):
+        number = col_to_index(col) + col_delta
+        if not 1 <= number <= MAX_EXCEL_COL:
+            return "#REF!"
+        col = index_to_col(number)
+    return col + row
+
+
+def _translate_ref(match: re.Match[str], row_delta: int, col_delta: int, relative: bool) -> str:
+    token = match.group()
+    col = match.group("column")
+    if col:
+        row = match.group("row")
+        return _translate_component(col.upper(), row, row_delta, col_delta, relative) or token
+    parts = []
+    for component in token.upper().split(":"):
+        col, row, row_only = REFERENCE_PART_RE.fullmatch(component).groups()
+        part = _translate_component(col or "", row or row_only or "", row_delta, col_delta, relative)
+        if part is None:
+            return token
+        parts.append(part)
+    return ":".join(parts)
+
+
+def _formula_text(
+    formula: str, row_delta: int = 0, col_delta: int = 0,
+    *, relative: bool = False, normalize: bool = True,
+) -> str:
+    if normalize:
+        formula = formula.strip().removeprefix("=").strip()
+        if '"' not in formula:
+            formula = formula.upper()
+            preserve_literals = False
+        else:
+            preserve_literals = True
+    else:
+        preserve_literals = False
+
+    def rewrite(match: re.Match[str]) -> str:
+        if match.lastgroup == "reference" and (relative or row_delta or col_delta):
+            return _translate_ref(match, row_delta, col_delta, relative)
+        if normalize and match.lastgroup == "space":
+            # A space between operands can be Excel's intersection operator.
+            start, end = match.span()
+            prev, following = formula[start - 1:start], formula[end:end + 1]
+            left_operand = prev and (prev.isalnum() or prev in "_])#")
+            right_operand = following and (following.isalnum() or following in "_$'[")
+            if following == "(" and prev in "])":
+                right_operand = True
+            return " " if left_operand and right_operand else ""
+        return match.group()
+
+    if not preserve_literals:
+        return FORMULA_PART_RE.sub(rewrite, formula)
+
+    chunks = []
+    end = 0
+    for match in FORMULA_PART_RE.finditer(formula):
+        chunks.append(formula[end:match.start()].upper())
+        token = rewrite(match)
+        chunks.append(token if match.lastgroup == "literal" else token.upper())
+        end = match.end()
+    chunks.append(formula[end:].upper())
+    return "".join(chunks)
+
+
 def _normalize_formula(formula: str) -> str:
-    f = formula.strip()
-    if f.startswith("="):
-        f = f[1:].strip()
-    if " " in f or "\t" in f or "\n" in f:
-        f = re.sub(r"\s+", "", f)
-    return f.upper()
+    return _formula_text(formula)
 
 
 def _canonicalize_formula_for_row(formula: str, row_num: int) -> str:
-    """Convert non-absolute row refs to R1C1-style relative offsets for shift-invariant row hashing."""
-    norm = _normalize_formula(formula)
-    if not norm:
-        return ""
-    def _rel(m: re.Match[str]) -> str:
-        col, abs_row, row_s = m.group(1), m.group(2), m.group(3)
-        if abs_row == "$":
-            return m.group(0)
-        delta = int(row_s) - row_num
-        return f"{col}[{delta:+d}]"
-    return REF_SHIFT_RE.sub(_rel, norm)
+    """Convert relative row references to offsets for shift-invariant row matching."""
+    return _formula_text(formula, -row_num, relative=True)
 
 
 def _format_formula(formula: str) -> str:
@@ -144,123 +254,194 @@ def _numbers_equal(a: str, b: str, tolerance: float) -> bool:
     return math.isclose(fa, fb, rel_tol=tolerance, abs_tol=tolerance)
 
 
-def _normalize_num_for_hash(val: str, tolerance: float) -> str:
+def _xml_root(zf: zipfile.ZipFile, part: str, tag: str, data: bytes | None = None) -> ET.Element:
     try:
-        f = float(val)
-        if tolerance > 0:
-            precision = max(0, min(9, int(-math.log10(tolerance)) - 1))
-            return f"{round(f, precision):.{precision}f}"
-        return f"{f:.9g}"
-    except ValueError:
-        return val
+        root = ET.fromstring(zf.read(part) if data is None else data)
+    except KeyError:
+        raise WorkbookError(f"missing XML part: {part}") from None
+    except ET.ParseError as exc:
+        raise WorkbookError(f"invalid XML in {part}: {exc}") from exc
+    if root.tag != tag:
+        raise WorkbookError(f"unexpected XML root in {part}: {root.tag}")
+    return root
 
 
-def load_workbook_meta(zf: zipfile.ZipFile) -> tuple[list[str], set[int], list[tuple[str, str]]]:
+def load_workbook_meta(
+    zf: zipfile.ZipFile,
+    strings_cache: dict[bytes, list[str]] | None = None,
+) -> tuple[list[str], set[int], list[tuple[str, str, str]], bool]:
     """Load sharedStrings, date style indices, and ordered (sheet_name, zip_path) pairs."""
     names = set(zf.namelist())
+    workbook_part = "xl/workbook.xml"
+    rels_part = "xl/_rels/workbook.xml.rels"
+    wb_root = _xml_root(zf, workbook_part, f"{{{NS_MAIN}}}workbook")
+    rel_root = _xml_root(zf, rels_part, f"{{{NS_PKG_REL}}}Relationships")
+    props = wb_root.find(f"{{{NS_MAIN}}}workbookPr")
+    date1904 = props is not None and props.get("date1904") in ("1", "true")
+
+    rel_map = {}
+    rel_ids = set()
+    optional_parts = {"sharedStrings": "xl/sharedStrings.xml", "styles": "xl/styles.xml"}
+    for rel in rel_root.findall(TAG_REL):
+        rel_id, target = rel.get("Id"), rel.get("Target")
+        if not rel_id or rel_id in rel_ids:
+            raise WorkbookError(f"missing or duplicate relationship ID in {rels_part}: {rel_id!r}")
+        rel_ids.add(rel_id)
+        if not target or rel.get("TargetMode") == "External":
+            continue
+        kind = rel.get("Type", "").rsplit("/", 1)[-1]
+        target = unquote(target)
+        if target.startswith("/"):
+            target = posixpath.normpath(target.lstrip("/"))
+        else:
+            target = posixpath.normpath(posixpath.join("xl", target))
+        rel_map[rel_id] = kind, target
+        if kind in optional_parts:
+            if target not in names:
+                raise WorkbookError(f"missing XML part: {target}")
+            optional_parts[kind] = target
 
     # 1. Shared Strings Table
     sst: list[str] = []
-    if "xl/sharedStrings.xml" in names:
-        root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
-        for si in root.findall(TAG_SI):
-            t_elem = si.find(TAG_T)
-            if t_elem is not None:
-                sst.append(t_elem.text or "")
-            else:
-                parts = []
-                for r_elem in si.findall(TAG_R):
-                    rt = r_elem.find(TAG_T)
-                    if rt is not None and rt.text:
-                        parts.append(rt.text)
-                sst.append("".join(parts))
+    strings_part = optional_parts["sharedStrings"]
+    if strings_part in names:
+        strings_data = zf.read(strings_part)
+        if strings_cache is not None and strings_data in strings_cache:
+            sst = strings_cache[strings_data]
+        else:
+            root = _xml_root(zf, strings_part, f"{{{NS_MAIN}}}sst", strings_data)
+            for si in root.findall(TAG_SI):
+                t_elem = si.find(TAG_T)
+                if t_elem is not None:
+                    sst.append(t_elem.text or "")
+                else:
+                    parts = []
+                    for r_elem in si.findall(TAG_R):
+                        rt = r_elem.find(TAG_T)
+                        if rt is not None and rt.text:
+                            parts.append(rt.text)
+                    sst.append("".join(parts))
+            if strings_cache is not None:
+                strings_cache[strings_data] = sst
 
     # 2. Styles (date format style indices)
     date_style_indices: set[int] = set()
-    if "xl/styles.xml" in names:
-        root = ET.fromstring(zf.read("xl/styles.xml"))
-        custom_date_fmts: set[int] = set()
+    styles_part = optional_parts["styles"]
+    if styles_part in names:
+        root = _xml_root(zf, styles_part, f"{{{NS_MAIN}}}styleSheet")
+        date_fmts = BUILTIN_DATE_FMT_IDS.copy()
         num_fmts = root.find(TAG_NUMFMTS)
         if num_fmts is not None:
             for nf in num_fmts.findall(TAG_NUMFMT):
                 fmt_id = int(nf.attrib.get("numFmtId", "-1"))
                 fmt_code = nf.attrib.get("formatCode", "")
-                if _is_date_format_code(fmt_code):
-                    custom_date_fmts.add(fmt_id)
+                if _is_calendar_format(fmt_code):
+                    date_fmts.add(fmt_id)
         cell_xfs = root.find(TAG_CELLXFS)
         if cell_xfs is not None:
             for idx, xf in enumerate(cell_xfs.findall(TAG_XF)):
                 fmt_id = int(xf.attrib.get("numFmtId", "0"))
-                if fmt_id in BUILTIN_DATE_FMT_IDS or fmt_id in custom_date_fmts:
+                if fmt_id in date_fmts:
                     date_style_indices.add(idx)
 
     # 3. Workbook sheets & relationship target resolution
-    rel_map: dict[str, str] = {}
-    if "xl/_rels/workbook.xml.rels" in names:
-        rel_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
-        for rel in rel_root.findall(TAG_REL):
-            r_id = rel.attrib.get("Id")
-            target = rel.attrib.get("Target", "")
-            if r_id and target:
-                if target.startswith("/"):
-                    target = target.lstrip("/")
-                elif not target.startswith("xl/"):
-                    target = f"xl/{target.lstrip('./')}"
-                rel_map[r_id] = target
+    sheets: list[tuple[str, str, str]] = []
+    sheet_list = wb_root.find(f"{{{NS_MAIN}}}sheets")
+    if sheet_list is None or not sheet_list.findall(TAG_SHEET):
+        raise WorkbookError(f"no sheet declarations in {workbook_part}")
+    seen = set()
+    for sheet in sheet_list.findall(TAG_SHEET):
+        sname, rel_id = sheet.get("name"), sheet.get(ATTR_R_ID)
+        if not sname or sname.upper() in seen:
+            raise WorkbookError(f"missing or duplicate sheet name in {workbook_part}: {sname}")
+        seen.add(sname.upper())
+        if rel_id not in rel_map:
+            raise WorkbookError(f"missing sheet relationship {rel_id!r} in {rels_part}")
+        kind, target = rel_map[rel_id]
+        if target not in names:
+            raise WorkbookError(f"missing XML part: {target}")
+        if kind not in ("worksheet", "chartsheet", "dialogsheet"):
+            raise WorkbookError(f"unsupported sheet relationship for {sname!r}: {kind}")
+        sheets.append((sname, target, kind))
 
-    sheets: list[tuple[str, str]] = []
-    if "xl/workbook.xml" in names:
-        wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
-        for sheet in wb_root.iter(TAG_SHEET):
-            sname = sheet.attrib.get("name", "Sheet")
-            r_id = sheet.attrib.get(ATTR_R_ID, "")
-            target = rel_map.get(r_id, "")
-            if target and target in names:
-                sheets.append((sname, target))
-
-    return sst, date_style_indices, sheets
+    return sst, date_style_indices, sheets, date1904
 
 
 _COL_CACHE: dict[str, int] = {}
 _DIGITS = "0123456789"
 
 
-def _col_idx_from_ref(ref: str) -> int:
-    col_str = ref.rstrip(_DIGITS)
-    idx = _COL_CACHE.get(col_str)
-    if idx is None:
-        idx = col_to_index(col_str)
-        _COL_CACHE[col_str] = idx
-    return idx
+TAG_SHEET_DATA = f"{{{NS_MAIN}}}sheetData"
+
+
+def _sheet_data(zf: zipfile.ZipFile, path: str, data: bytes, kind: str) -> ET.Element:
+    root = _xml_root(zf, path, f"{{{NS_MAIN}}}{kind}", data)
+    if kind != "worksheet":
+        return ET.Element(TAG_SHEET_DATA)
+    sheet_data = root.find(TAG_SHEET_DATA)
+    if sheet_data is None:
+        raise WorkbookError(f"missing sheetData in {path}")
+    return sheet_data
+
+
+def _validate_identical_sheet(path: str, data: bytes, kind: str, has_strings: bool) -> None:
+    """Check required XML without allocating a tree for unchanged data."""
+    parser = expat.ParserCreate(namespace_separator=" ")
+    depth = 0
+    seen_data = False
+
+    def start(name: str, attrs: dict[str, str]) -> None:
+        nonlocal depth, seen_data
+        if depth == 0 and name != f"{NS_MAIN} {kind}":
+            raise WorkbookError(f"unexpected XML root in {path}: {name}")
+        if kind != "worksheet" or (depth == 1 and name == f"{NS_MAIN} sheetData"):
+            seen_data = True
+            if has_strings or kind != "worksheet":
+                parser.StartElementHandler = parser.EndElementHandler = None
+        if not has_strings and name == f"{NS_MAIN} c" and attrs.get("t") == "s":
+            raise WorkbookError(f"missing shared strings for referenced cell in {path}: {attrs.get('r')}")
+        depth += 1
+
+    def end(_name: str) -> None:
+        nonlocal depth
+        depth -= 1
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    try:
+        parser.Parse(data, True)
+    except expat.ExpatError as exc:
+        raise WorkbookError(f"invalid XML in {path}: {exc}") from exc
+    finally:
+        parser.StartElementHandler = parser.EndElementHandler = None
+    if not seen_data:
+        raise WorkbookError(f"missing sheetData in {path}")
 
 
 def extract_sheet_rows(
-    zf: zipfile.ZipFile,
+    sheet_data: ET.Element,
     sheet_path: str,
     sst: list[str],
     date_style_indices: set[int],
-    tolerance: float,
-) -> list[tuple[int, dict[int, Cell], int]]:
-    """Return list of (orig_row_num, {col_idx: Cell}, row_fingerprint)."""
-    root = ET.fromstring(zf.read(sheet_path))
-    rows: list[tuple[int, dict[int, Cell], int]] = []
-    shared_formulas: dict[str, str] = {}
-    has_dates = bool(date_style_indices)
-    sst_len = len(sst)
-    precision = max(0, min(9, int(-math.log10(tolerance)) - 1)) if tolerance > 0 else 9
-    col_cache_get = _COL_CACHE.get
-    tag_f = TAG_F
-    tag_v = TAG_V
-    tag_is = TAG_IS
-    tag_t = TAG_T
-
-    for row_elem in root.iter(TAG_ROW):
-        r_attr = row_elem.attrib.get("r")
-        row_num = int(r_attr) if r_attr else (len(rows) + 1)
+    date1904: bool,
+    reuse: dict[int, ParsedRow] | None = None,
+) -> list[ParsedRow]:
+    """Read typed cells and expand shared formulas."""
+    rows: list[ParsedRow] = []
+    shared_formulas: dict[int, tuple[int, int, str]] = {}
+    pending: list[tuple[int, int, int, dict[int, Cell]]] = []
+    last_row = 0
+    for row_elem in sheet_data.iter(TAG_ROW):
+        r_attr = row_elem.get("r")
+        row_num = int(r_attr) if r_attr else last_row + 1
+        if not last_row < row_num <= MAX_EXCEL_ROW:
+            raise WorkbookError(f"invalid row order or index in {sheet_path}: {row_num}")
+        last_row = row_num
+        if reuse and row_num in reuse:
+            rows.append(reuse[row_num])
+            continue
         cells: dict[int, Cell] = {}
-        fp_parts: list[tuple[int, str, str]] = []
         fallback_col = 1
-
         for c_elem in row_elem:
             if c_elem.tag != TAG_C:
                 continue
@@ -268,7 +449,7 @@ def extract_sheet_rows(
             ref = attrib.get("r")
             if ref:
                 col_str = ref.rstrip(_DIGITS)
-                col_idx = col_cache_get(col_str)
+                col_idx = _COL_CACHE.get(col_str)
                 if col_idx is None:
                     col_idx = col_to_index(col_str)
                     _COL_CACHE[col_str] = col_idx
@@ -278,89 +459,138 @@ def extract_sheet_rows(
 
             c_type = attrib.get("t", "")
             formula = ""
-            raw_v = ""
-
-            for child in c_elem:
-                ctag = child.tag
-                if ctag == tag_v:
-                    raw_v = child.text or ""
-                elif ctag == tag_f:
-                    f_text = (child.text or "").strip()
-                    f_attrib = child.attrib
-                    if f_attrib.get("t") == "shared":
-                        si = f_attrib.get("si", "")
-                        if si:
-                            if f_text:
-                                shared_formulas[si] = f_text
-                                formula = f_text
-                            else:
-                                master = shared_formulas.get(si, "")
-                                formula = f"[SHARED:{si}] {master}".strip()
-                    elif f_text:
+            shared_index = None
+            f_elem = c_elem.find(TAG_F)
+            if f_elem is not None:
+                f_text = (f_elem.text or "").strip()
+                f_type = f_elem.get("t")
+                if f_type == "shared":
+                    shared_index = f_elem.get("si")
+                    if shared_index is None or not shared_index.isascii() or not shared_index.isdecimal():
+                        raise WorkbookError(f"invalid shared formula index in {sheet_path}: {ref}")
+                    shared_index = int(shared_index)
+                    if f_text:
+                        if shared_index in shared_formulas:
+                            raise WorkbookError(f"duplicate shared formula master {shared_index} in {sheet_path}")
+                        shared_formulas[shared_index] = row_num, col_idx, f_text
                         formula = f_text
-                elif ctag == tag_is and c_type == "inlineStr":
-                    raw_v = "".join(t.text or "" for t in child.iter(tag_t))
+                    else:
+                        pending.append((shared_index, row_num, col_idx, cells))
+                elif f_text:
+                    formula = f_text
+                elif f_type == "dataTable":
+                    # Data table formulas store their inputs in attributes instead of text.
+                    attrs = " ".join(f"{k}={v}" for k, v in sorted(f_elem.attrib.items()))
+                    formula = f"[DATA TABLE {attrs}]"
+                else:
+                    raise WorkbookError(f"missing formula text in {sheet_path}: {ref}")
+
+            if c_type == "inlineStr":
+                inline = c_elem.find(TAG_IS)
+                raw_v = "".join(t.text or "" for t in inline.iter(TAG_T)) if inline is not None else ""
+            else:
+                raw_v = c_elem.findtext(TAG_V, "")
 
             if c_type == "s":
-                resolved_type = "s"
-                if raw_v:
-                    s_idx = int(raw_v)
-                    val = sst[s_idx] if 0 <= s_idx < sst_len else raw_v
-                else:
-                    val = ""
-                norm_v = val
-            elif c_type == "inlineStr" or c_type == "str":
-                resolved_type = "s"
-                val = raw_v
-                norm_v = val
+                try:
+                    index = int(raw_v)
+                    if index < 0:
+                        raise IndexError
+                    val, resolved_type = sst[index], "s"
+                except (ValueError, IndexError):
+                    raise WorkbookError(f"invalid shared string index in {sheet_path}: {ref}") from None
+            elif c_type in ("inlineStr", "str"):
+                val, resolved_type = raw_v, "s"
             elif c_type == "b":
-                resolved_type = "b"
-                val = "TRUE" if raw_v == "1" else "FALSE"
-                norm_v = val
+                val, resolved_type = ("TRUE" if raw_v in ("1", "true") else "FALSE"), "b"
             elif c_type == "e":
-                resolved_type = "e"
-                val = raw_v
-                norm_v = val
+                val, resolved_type = raw_v, "e"
+            elif c_type == "d" and raw_v:
+                val, resolved_type = _date_text(datetime.datetime.fromisoformat(raw_v)), "d"
+            elif raw_v:
+                is_date = date_style_indices and int(attrib.get("s", "0")) in date_style_indices
+                val = _format_excel_date(raw_v, date1904) if is_date else raw_v
+                resolved_type = "d" if is_date else "n"
             else:
-                if raw_v and has_dates:
-                    s_attr = attrib.get("s")
-                    if s_attr is not None and int(s_attr) in date_style_indices:
-                        resolved_type = "d"
-                        val = _format_excel_date(raw_v)
-                        norm_v = val
-                    else:
-                        resolved_type = "n"
-                        val = raw_v
-                        if "." in raw_v or "e" in raw_v or "E" in raw_v:
-                            try:
-                                norm_v = f"{round(float(raw_v), precision):.{precision}f}"
-                            except ValueError:
-                                norm_v = raw_v
-                        else:
-                            norm_v = raw_v
-                elif raw_v:
-                    resolved_type = "n"
-                    val = raw_v
-                    if "." in raw_v or "e" in raw_v or "E" in raw_v:
-                        try:
-                            norm_v = f"{round(float(raw_v), precision):.{precision}f}"
-                        except ValueError:
-                            norm_v = raw_v
-                    else:
-                        norm_v = raw_v
-                else:
-                    resolved_type = ""
-                    val = ""
-                    norm_v = ""
+                val, resolved_type = "", ""
 
-            if val != "" or formula != "":
+            if val or formula or shared_index is not None or resolved_type == "s":
                 cells[col_idx] = (val, formula, resolved_type)
-                fp_parts.append((col_idx, norm_v, _canonicalize_formula_for_row(formula, row_num) if formula else ""))
-
         if cells:
-            rows.append((row_num, cells, hash(tuple(fp_parts))))
+            rows.append((row_num, cells))
+
+    for si, row_num, col_idx, cells in pending:
+        if si not in shared_formulas:
+            raise WorkbookError(f"missing shared formula master {si} in {sheet_path}")
+        base_row, base_col, formula = shared_formulas[si]
+        val, _, kind = cells[col_idx]
+        cells[col_idx] = (val, _formula_text(
+            formula, row_num - base_row, col_idx - base_col, normalize=False,
+        ), kind)
 
     return rows
+
+
+def _shared_formula_present(data: ET.Element) -> bool:
+    return any(f.get("t") == "shared" for f in data.iter(TAG_F))
+
+
+def _unchanged_rows(data_a: ET.Element, data_b: ET.Element, rows: list[ParsedRow]) -> dict[int, ParsedRow]:
+    # An identical follower can change when its shared formula master changes.
+    if _shared_formula_present(data_a) or _shared_formula_present(data_b):
+        return {}
+    old_rows = {row[0]: row for row in rows}
+    reuse: dict[int, ParsedRow] = {}
+    for a, b in zip(data_a.iter(TAG_ROW), data_b.iter(TAG_ROW)):
+        r = a.get("r")
+        if not r or r != b.get("r"):
+            continue
+        key = int(r)
+        if key in old_rows and all(
+            x.tag == y.tag and x.attrib == y.attrib and x.text == y.text and len(x) == len(y)
+            for x, y in zip(a.iter(), b.iter())
+        ):
+            # Equal child counts in preorder imply equal tree shapes.
+            reuse[key] = old_rows[key]
+    return reuse
+
+
+def _row_alignment_keys(
+    rows_a: list[ParsedRow], rows_b: list[ParsedRow], identical: dict[int, ParsedRow],
+) -> tuple[list[Row], list[Row]]:
+    anchored = set()
+    if identical:
+        def first_value(cells: dict[int, Cell]) -> tuple[int, str, str]:
+            col = min(cells)
+            value, _, kind = cells[col]
+            return col, value, kind
+
+        count_a = Counter(first_value(cells) for _, cells in rows_a)
+        count_b = Counter(first_value(cells) for _, cells in rows_b)
+        for row, cells in identical.values():
+            anchor = first_value(cells)
+            if count_a[anchor] == count_b[anchor] == 1:
+                # No other row can have the same full key if this typed value is unique.
+                anchored.add(row)
+
+    canonicalize = lru_cache(maxsize=8192)(_canonicalize_formula_for_row)
+
+    def with_keys(rows: list[ParsedRow]) -> list[Row]:
+        return [
+            (row, cells, row if row in anchored else tuple(
+                (col, (cell[0], canonicalize(cell[1], row), cell[2]) if cell[1] else cell)
+                for col, cell in sorted(cells.items())
+            ))
+            for row, cells in rows
+        ]
+
+    return with_keys(rows_a), with_keys(rows_b)
+
+
+def _values_equal(a: Cell, b: Cell, tolerance: float) -> bool:
+    return a[2] == b[2] and (a[0] == b[0] or (
+        a[2] == "n" and _numbers_equal(a[0], b[0], tolerance)
+    ))
 
 
 def _row_similarity(cells_a: dict[int, Cell], cells_b: dict[int, Cell], tolerance: float) -> float:
@@ -371,22 +601,22 @@ def _row_similarity(cells_a: dict[int, Cell], cells_b: dict[int, Cell], toleranc
     for k in keys:
         ca = cells_a.get(k, EMPTY_CELL)
         cb = cells_b.get(k, EMPTY_CELL)
-        if ca[0] == cb[0] or (ca[2] == "n" and cb[2] == "n" and _numbers_equal(ca[0], cb[0], tolerance)):
+        if _values_equal(ca, cb, tolerance):
             matches += 1
     return matches / len(keys)
 
 
 def _pair_replace_block(
-    old_slice: list[tuple[int, dict[int, Cell], int]],
-    new_slice: list[tuple[int, dict[int, Cell], int]],
+    old_slice: list[Row],
+    new_slice: list[Row],
     tolerance: float,
-) -> list[tuple[str, tuple[int, dict[int, Cell], int] | None, tuple[int, dict[int, Cell], int] | None]]:
+) -> list[tuple[str, Row | None, Row | None]]:
     """Pair modified rows inside a replace opcode using column-value similarity."""
     if len(old_slice) == len(new_slice):
         return [("modified", o, n) for o, n in zip(old_slice, new_slice)]
 
     # Greedy similarity matching for asymmetric replace blocks (e.g. modify + insert)
-    ops: list[tuple[str, tuple[int, dict[int, Cell], int] | None, tuple[int, dict[int, Cell], int] | None]] = []
+    ops: list[tuple[str, Row | None, Row | None]] = []
     used_new: set[int] = set()
     used_old: set[int] = set()
 
@@ -426,6 +656,7 @@ def diff_cell(
     old_c: Cell,
     new_c: Cell,
     tolerance: float,
+    aligned_rows: dict[int, int | None],
 ) -> dict[str, Any] | None:
     """Compare two aligned cells and classify semantic diff severity."""
     ov, of, ot = old_c
@@ -435,7 +666,16 @@ def diff_cell(
     coord = f"{col_letter}{new_row_num}"
     old_coord = f"{col_letter}{old_row_num}"
 
-    val_same = (ov == nv) or (ot == "n" and nt == "n" and _numbers_equal(ov, nv, tolerance))
+    val_same = _values_equal(old_c, new_c, tolerance)
+
+    if of and new_c == EMPTY_CELL:
+        return {
+            "sheet": sheet, "coord": coord, "old_coord": old_coord,
+            "kind": "FORMULA_CHANGED", "severity": "HIGH",
+            "old_formula": _format_formula(of), "new_formula": "",
+            "old_value": ov, "new_value": "", "value_unchanged": False,
+            "formulas_removed": 1, "message": f"Formula removed: {_format_formula(of)}",
+        }
 
     # Case 1: Formula overwritten with hardcoded constant (CRITICAL)
     if of and not nf:
@@ -475,12 +715,13 @@ def diff_cell(
 
     # Case 3: Both have formulas
     if of and nf:
-        # Handle shared formula shifts gracefully if both are shared references
         norm_of = _normalize_formula(of)
         norm_nf = _normalize_formula(nf)
         if norm_of != norm_nf:
             # Ignore pure row-offset shift when rows were inserted/deleted above
-            if old_row_num != new_row_num and _is_pure_row_shift(of, nf, new_row_num - old_row_num):
+            if old_row_num != new_row_num and _is_pure_row_shift(
+                of, norm_nf, new_row_num - old_row_num, sheet, aligned_rows,
+            ):
                 if val_same:
                     return None
             else:
@@ -526,26 +767,49 @@ def diff_cell(
             "old_value": ov,
             "new_value": nv,
             "value_unchanged": False,
-            "message": f"Value changed: {ov!r} -> {nv!r}",
+            **({"old_type": ot, "new_type": nt} if ot != nt else {}),
+            "message": (
+                f"Value type changed: {ot or 'empty'} -> {nt or 'empty'} ({ov!r} -> {nv!r})"
+                if ot != nt else f"Value changed: {ov!r} -> {nv!r}"
+            ),
         }
     return None
 
 
 
-def _is_pure_row_shift(old_f: str, new_f: str, delta: int) -> bool:
-    """Check if new_f is identical to old_f shifted by `delta` rows for non-absolute row refs."""
-    if delta == 0:
+def _is_pure_row_shift(
+    old_f: str, new_normalized: str, delta: int, sheet: str,
+    aligned_rows: dict[int, int | None],
+) -> bool:
+    """Verify that a relative shift agrees with the rows known to have moved."""
+    if _formula_text(old_f, delta) != new_normalized:
         return False
+    previous = None
+    for match in FORMULA_PART_RE.finditer(old_f):
+        if match.lastgroup == "qualifier":
+            qualifier = match.group()[:-1]
+            if not qualifier and previous is not None and not old_f[previous.end():match.start()].strip():
+                token = previous.group()
+                if token.startswith("'"):
+                    qualifier = token[1:-1].replace("''", "'")
+            external = old_f[:match.start()].rstrip().endswith("]")
+            # Infer shifts only from references to the sheet being aligned.
+            if external or qualifier.upper() != sheet.upper():
+                return False
+        if match.lastgroup != "space":
+            previous = match
+        if match.lastgroup != "reference":
+            continue
+        for component in match.group().upper().split(":"):
+            _, row, row_only = REFERENCE_PART_RE.fullmatch(component).groups()
+            row = row or row_only
+            if row and not row.startswith("$"):
+                previous = int(row)
+                shifted = previous + delta
+                if not 1 <= shifted <= MAX_EXCEL_ROW or aligned_rows.get(previous, shifted) != shifted:
+                    return False
+    return True
 
-    def shift_match(m: re.Match[str]) -> str:
-        col, abs_row, row_s = m.group(1), m.group(2), m.group(3)
-        if abs_row == "$":
-            return m.group(0)
-        new_r = int(row_s) + delta
-        return f"{col}{new_r}"
-
-    shifted = REF_SHIFT_RE.sub(shift_match, old_f)
-    return _normalize_formula(shifted) == _normalize_formula(new_f)
 
 
 def _format_row_preview(cells: dict[int, Cell], max_cols: int = 6) -> str:
@@ -559,15 +823,32 @@ def _format_row_preview(cells: dict[int, Cell], max_cols: int = 6) -> str:
     return " | ".join(items) + suffix
 
 
+def _row_removed(sheet: str, row: Row) -> dict[str, Any]:
+    row_num, cells, _ = row
+    preview = _format_row_preview(cells)
+    count = sum(bool(formula) for _, formula, _ in cells.values())
+    return {
+        "sheet": sheet, "coord": f"Row {row_num}", "old_coord": f"Row {row_num}",
+        "kind": "ROW_REMOVED", "severity": "HIGH" if count else "INFO",
+        "old_formula": "", "new_formula": "", "old_value": preview, "new_value": "",
+        "value_unchanged": False, "formulas_removed": count,
+        "message": f"Row {row_num} removed: {preview}",
+    }
+
+
 def diff_workbooks(path_a: Path, path_b: Path, tolerance: float = 1e-9) -> dict[str, Any]:
     """Compare two .xlsx/.xlsm workbooks and return a structured diff report."""
+    if not math.isfinite(tolerance) or tolerance < 0:
+        raise WorkbookError("tolerance must be finite and nonnegative")
     with zipfile.ZipFile(path_a, "r") as zfa, zipfile.ZipFile(path_b, "r") as zfb:
-        sst_a, date_a, sheets_a = load_workbook_meta(zfa)
-        sst_b, date_b, sheets_b = load_workbook_meta(zfb)
+        strings_cache: dict[bytes, list[str]] = {}
+        sst_a, date_a, sheets_a, epoch_a = load_workbook_meta(zfa, strings_cache)
+        sst_b, date_b, sheets_b, epoch_b = load_workbook_meta(zfb, strings_cache)
+        same_context = sst_a == sst_b and date_a == date_b and epoch_a == epoch_b
 
-        map_a = dict(sheets_a)
-        map_b = dict(sheets_b)
-        order_sheets = list(dict.fromkeys([s for s, _ in sheets_a] + [s for s, _ in sheets_b]))
+        map_a = {name: (path, kind) for name, path, kind in sheets_a}
+        map_b = {name: (path, kind) for name, path, kind in sheets_b}
+        order_sheets = dict.fromkeys((*map_a, *map_b))
 
         events: list[dict[str, Any]] = []
         sheet_summaries: list[dict[str, Any]] = []
@@ -576,6 +857,10 @@ def diff_workbooks(path_a: Path, path_b: Path, tolerance: float = 1e-9) -> dict[
             in_a = sname in map_a
             in_b = sname in map_b
             if in_a and not in_b:
+                path, kind = map_a[sname]
+                data = _sheet_data(zfa, path, zfa.read(path), kind)
+                # Count formula cells even when alignment has no corresponding row.
+                removed = sum(1 for _ in data.iter(TAG_F))
                 ev = {
                     "sheet": sname,
                     "coord": "-",
@@ -587,6 +872,7 @@ def diff_workbooks(path_a: Path, path_b: Path, tolerance: float = 1e-9) -> dict[
                     "old_value": sname,
                     "new_value": "",
                     "value_unchanged": False,
+                    "formulas_removed": removed,
                     "message": f"Worksheet '{sname}' was removed",
                 }
                 events.append(ev)
@@ -594,6 +880,8 @@ def diff_workbooks(path_a: Path, path_b: Path, tolerance: float = 1e-9) -> dict[
                 continue
 
             if in_b and not in_a:
+                path, kind = map_b[sname]
+                _sheet_data(zfb, path, zfb.read(path), kind)
                 ev = {
                     "sheet": sname,
                     "coord": "-",
@@ -611,102 +899,73 @@ def diff_workbooks(path_a: Path, path_b: Path, tolerance: float = 1e-9) -> dict[
                 sheet_summaries.append({"sheet": sname, "status": "added", "diff_count": 1})
                 continue
 
-            if sst_a == sst_b and date_a == date_b and zfa.read(map_a[sname]) == zfb.read(map_b[sname]):
+            part_a, kind_a = map_a[sname]
+            part_b, kind_b = map_b[sname]
+            raw_a, raw_b = zfa.read(part_a), zfb.read(part_b)
+            if same_context and kind_a == kind_b and raw_a == raw_b:
+                _validate_identical_sheet(part_a, raw_a, kind_a, bool(sst_a))
                 sheet_summaries.append({"sheet": sname, "status": "unchanged", "diff_count": 0})
                 continue
 
-            rows_a = extract_sheet_rows(zfa, map_a[sname], sst_a, date_a, tolerance)
-            rows_b = extract_sheet_rows(zfb, map_b[sname], sst_b, date_b, tolerance)
+            data_a = _sheet_data(zfa, part_a, raw_a, kind_a)
+            data_b = _sheet_data(zfb, part_b, raw_b, kind_b) if raw_a != raw_b or kind_a != kind_b else data_a
+            cells_a = extract_sheet_rows(data_a, part_a, sst_a, date_a, epoch_a)
+            reuse = _unchanged_rows(data_a, data_b, cells_a) if same_context else {}
+            cells_b = extract_sheet_rows(data_b, part_b, sst_b, date_b, epoch_b, reuse)
+            rows_a, rows_b = _row_alignment_keys(cells_a, cells_b, reuse)
 
             fp_a = [r[2] for r in rows_a]
             fp_b = [r[2] for r in rows_b]
 
-            # Fast path: identical sheet fingerprints
-            if fp_a == fp_b:
+            if fp_a == fp_b and all(a[0] == b[0] for a, b in zip(rows_a, rows_b)):
                 sheet_summaries.append({"sheet": sname, "status": "unchanged", "diff_count": 0})
                 continue
 
             matcher = difflib.SequenceMatcher(None, fp_a, fp_b, autojunk=False)
-            sheet_events: list[dict[str, Any]] = []
-
+            operations: list[tuple[str, Row | None, Row | None]] = []
             for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                old, new = rows_a[i1:i2], rows_b[j1:j2]
                 if tag == "equal":
-                    continue
+                    operations.extend(("equal", a, b) for a, b in zip(old, new))
                 elif tag == "delete":
-                    for o_row in rows_a[i1:i2]:
-                        sheet_events.append({
-                            "sheet": sname,
-                            "coord": f"Row {o_row[0]}",
-                            "old_coord": f"Row {o_row[0]}",
-                            "kind": "ROW_REMOVED",
-                            "severity": "INFO",
-                            "old_formula": "",
-                            "new_formula": "",
-                            "old_value": _format_row_preview(o_row[1]),
-                            "new_value": "",
-                            "value_unchanged": False,
-                            "message": f"Row {o_row[0]} removed: {_format_row_preview(o_row[1])}",
-                        })
+                    operations.extend(("removed", row, None) for row in old)
                 elif tag == "insert":
-                    for n_row in rows_b[j1:j2]:
-                        sheet_events.append({
-                            "sheet": sname,
-                            "coord": f"Row {n_row[0]}",
-                            "old_coord": "-",
-                            "kind": "ROW_ADDED",
-                            "severity": "INFO",
-                            "old_formula": "",
-                            "new_formula": "",
-                            "old_value": "",
-                            "new_value": _format_row_preview(n_row[1]),
-                            "value_unchanged": False,
-                            "message": f"Row {n_row[0]} added: {_format_row_preview(n_row[1])}",
-                        })
-                elif tag == "replace":
-                    paired = _pair_replace_block(rows_a[i1:i2], rows_b[j1:j2], tolerance)
-                    for op, o_row, n_row in paired:
-                        if op == "removed" and o_row is not None:
-                            sheet_events.append({
-                                "sheet": sname,
-                                "coord": f"Row {o_row[0]}",
-                                "old_coord": f"Row {o_row[0]}",
-                                "kind": "ROW_REMOVED",
-                                "severity": "INFO",
-                                "old_formula": "",
-                                "new_formula": "",
-                                "old_value": _format_row_preview(o_row[1]),
-                                "new_value": "",
-                                "value_unchanged": False,
-                                "message": f"Row {o_row[0]} removed: {_format_row_preview(o_row[1])}",
-                            })
-                        elif op == "added" and n_row is not None:
-                            sheet_events.append({
-                                "sheet": sname,
-                                "coord": f"Row {n_row[0]}",
-                                "old_coord": "-",
-                                "kind": "ROW_ADDED",
-                                "severity": "INFO",
-                                "old_formula": "",
-                                "new_formula": "",
-                                "old_value": "",
-                                "new_value": _format_row_preview(n_row[1]),
-                                "value_unchanged": False,
-                                "message": f"Row {n_row[0]} added: {_format_row_preview(n_row[1])}",
-                            })
-                        elif op == "modified" and o_row is not None and n_row is not None:
-                            all_cols = sorted(set(o_row[1].keys()) | set(n_row[1].keys()))
-                            for col_idx in all_cols:
-                                ev = diff_cell(
-                                    sname,
-                                    o_row[0],
-                                    n_row[0],
-                                    col_idx,
-                                    o_row[1].get(col_idx, EMPTY_CELL),
-                                    n_row[1].get(col_idx, EMPTY_CELL),
-                                    tolerance,
-                                )
-                                if ev is not None:
-                                    sheet_events.append(ev)
+                    operations.extend(("added", None, row) for row in new)
+                else:
+                    operations.extend(_pair_replace_block(old, new, tolerance))
+
+            aligned_rows = {a[0]: b[0] if b else None for _, a, b in operations if a}
+            sheet_events: list[dict[str, Any]] = []
+            for op, old_row, new_row in operations:
+                if old_row is None:
+                    row_num, cells, _ = new_row
+                    preview = _format_row_preview(cells)
+                    sheet_events.append({
+                        "sheet": sname, "coord": f"Row {row_num}", "old_coord": "-",
+                        "kind": "ROW_ADDED", "severity": "INFO", "old_formula": "",
+                        "new_formula": "", "old_value": "", "new_value": preview,
+                        "value_unchanged": False, "message": f"Row {row_num} added: {preview}",
+                    })
+                elif new_row is None:
+                    sheet_events.append(_row_removed(sname, old_row))
+                else:
+                    old_num, old_cells, _ = old_row
+                    new_num, new_cells, _ = new_row
+                    if op == "equal":
+                        if old_num == new_num:
+                            continue
+                        # Relative row keys can align a moved formula with a changed target.
+                        columns = sorted(col for col, cell in old_cells.items() if cell[1])
+                    else:
+                        columns = sorted(old_cells.keys() | new_cells.keys())
+                    for col in columns:
+                        event = diff_cell(
+                            sname, old_num, new_num, col,
+                            old_cells.get(col, EMPTY_CELL), new_cells.get(col, EMPTY_CELL),
+                            tolerance, aligned_rows,
+                        )
+                        if event is not None:
+                            sheet_events.append(event)
 
             events.extend(sheet_events)
             sheet_summaries.append({
@@ -724,6 +983,7 @@ def diff_workbooks(path_a: Path, path_b: Path, tolerance: float = 1e-9) -> dict[
         "formula_hardcoded": sum(1 for e in events if e["kind"] == "FORMULA_HARDCODED"),
         "formula_changed": sum(1 for e in events if e["kind"] == "FORMULA_CHANGED"),
         "formula_added": sum(1 for e in events if e["kind"] == "FORMULA_ADDED"),
+        "formula_removed": sum(e.get("formulas_removed", 0) for e in events),
         "value_changed": sum(1 for e in events if e["kind"] == "VALUE_CHANGED"),
         "rows_changed": sum(1 for e in events if e["kind"] in ("ROW_ADDED", "ROW_REMOVED")),
         "sheets_changed": sum(1 for e in events if e["kind"] in ("SHEET_ADDED", "SHEET_REMOVED")),
@@ -782,12 +1042,16 @@ def render_cli(report: dict[str, Any], use_color: bool = True) -> str:
             lines.append(f"    New: {ev['new_value']}  [HARDCODED CONSTANT]")
         elif ev["kind"] == "FORMULA_CHANGED":
             lines.append(f"    Old: {ev['old_formula']}  (value={ev['old_value']})")
-            lines.append(f"    New: {ev['new_formula']}  (value={ev['new_value']})")
+            lines.append(f"    New: {ev['new_formula']}  (value={ev['new_value']})" if ev["new_formula"] else "    Formula removed")
         elif ev["kind"] == "VALUE_CHANGED":
             lines.append(f"    Old: {ev['old_value']}")
             lines.append(f"    New: {ev['new_value']}")
+            if "old_type" in ev:
+                lines.append(f"    {ev['message']}")
         else:
             lines.append(f"    {ev['message']}")
+            if ev.get("formulas_removed"):
+                lines.append(f"    Formulas removed: {ev['formulas_removed']}")
     return "\n".join(lines)
 
 
@@ -813,13 +1077,22 @@ def render_html(report: dict[str, Any]) -> str:
             new_col = f'<strong>{esc(ev["new_value"])}</strong> {note}<div class="subval">Hardcoded constant</div>'
         elif kind == "FORMULA_CHANGED":
             old_col = f'<code>{esc(ev["old_formula"])}</code><div class="subval">Value: {esc(ev["old_value"])}</div>'
-            new_col = f'<code>{esc(ev["new_formula"])}</code><div class="subval">Value: {esc(ev["new_value"])}</div>'
+            new_col = (
+                f'<code>{esc(ev["new_formula"])}</code><div class="subval">Value: {esc(ev["new_value"])}</div>'
+                if ev["new_formula"] else '<div class="subval">Formula removed</div>'
+            )
         elif kind == "FORMULA_ADDED":
             old_col = f'{esc(ev["old_value"])}'
             new_col = f'<code>{esc(ev["new_formula"])}</code><div class="subval">Value: {esc(ev["new_value"])}</div>'
         else:
             old_col = esc(ev["old_value"]) if ev["old_value"] else '<span class="muted">—</span>'
             new_col = esc(ev["new_value"]) if ev["new_value"] else '<span class="muted">—</span>'
+            if ev.get("formulas_removed"):
+                old_col += f'<div class="subval">Formulas removed: {ev["formulas_removed"]}</div>'
+            if "old_type" in ev:
+                labels = {"n": "Number", "s": "Text", "b": "Boolean", "d": "Date", "e": "Error", "": "Empty"}
+                old_col += f'<div class="subval">{labels[ev["old_type"]]}</div>'
+                new_col += f'<div class="subval">{labels[ev["new_type"]]}</div>'
 
         rows_html.append(
             f'<tr class="diff-row sev-{sev}" data-kind="{esc(kind)}" data-sheet="{esc(ev["sheet"])}">'
@@ -1013,7 +1286,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", dest="json_path", type=Path, default=None, help="Write JSON report to path")
     parser.add_argument("--tolerance", type=float, default=1e-9, help="Floating-point equality tolerance (default: 1e-9)")
     parser.add_argument("--fail-on-diff", action="store_true", help="Exit with code 1 if any semantic diff is found")
-    parser.add_argument("--fail-on-formula-change", action="store_true", help="Exit with code 1 if any formula was hardcoded or changed")
+    parser.add_argument("--fail-on-formula-change", action="store_true", help="Exit with code 1 if any existing formula was hardcoded, changed or removed")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors in CLI output")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
@@ -1028,6 +1301,9 @@ def main(argv: list[str] | None = None) -> int:
         report = diff_workbooks(args.file_a, args.file_b, tolerance=args.tolerance)
     except zipfile.BadZipFile as exc:
         print(f"Error: invalid or encrypted .xlsx file ({exc})", file=sys.stderr)
+        return 2
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"Error: unable to read workbook ({exc})", file=sys.stderr)
         return 2
 
     if args.json_path:
@@ -1048,7 +1324,7 @@ def main(argv: list[str] | None = None) -> int:
     print(render_cli(report, use_color=use_color))
 
     s = report["summary"]
-    if args.fail_on_formula_change and (s["formula_hardcoded"] > 0 or s["formula_changed"] > 0):
+    if args.fail_on_formula_change and (s["formula_hardcoded"] or s["formula_changed"] or s["formula_removed"]):
         return 1
     if args.fail_on_diff and s["total"] > 0:
         return 1
